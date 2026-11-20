@@ -1,1 +1,436 @@
+﻿Міністерство освіти і науки України
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Кафедра програмної інженерії
 
+
+ЗВІТ
+до лабораторної роботи №2
+з дисципліни «Аналіз та рефакторинг коду»
+
+
+
+
+Виконав:
+ст. гр. ПЗПІ-24-4
+Замаруєв Денис
+Перевірив:
+асистент кафедри ПІ
+Дашенков Дмитро Сергійович
+
+
+
+
+Харків 2026
+1 МЕТА РОБОТИ
+Метою лабораторної роботи є проєктування архітектури серверної частини програмної системи ведення персонального щоденника подій із добровільного браслета, розробка UML-діаграми прецедентів, проєктування концептуальної та фізичної моделей бази даних, реалізація прикладного програмного інтерфейсу та налаштування взаємодії серверної частини із системою керування базами даних засобами об’єктно-реляційного відображення.
+2 ХІД РОБОТИ
+2.1 Опис інженерних рішень
+Серверну частину програмної системи реалізовано мовою програмування Java 21 із використанням фреймворку Spring Boot 3.4.1 та реляційної СУБД PostgreSQL 16. Взаємодія між компонентами побудована за клієнт-серверною архітектурою:
+    1. IoT-браслет фіксує апаратні жести користувача (одиночне, подвійне, довге натискання, сенсорний дотик, струс), накопичує часові мітки у локальному буфері та пакетно передає їх на сервер протоколом HTTPS у форматі JSON.
+    2. Мобільний застосунок та вебклієнт взаємодіють із сервером через REST API, забезпечуючи керування профілем, налаштування жестів, підтвердження подій, ведення нотаток, перегляд підсумків дня та керування параметрами приватності.
+    3. Сервіс мовної моделі підключається через ізольований адаптер для формування щоденних зведень і чернеток нагадувань виключно за наявності явної згоди користувача.
+Внутрішню структуру бекенду поділено на п’ять логічних шарів:
+    • Контролер приймає HTTP-запити, виконує валідацію вхідних DTO-моделей та повертає JSON-відповіді.
+    • Шар безпеки реалізує автентифікацію без збереження стану на основі токенів JWT та розмежування прав доступу за ролями USER і ADMIN.
+    • Сервіс виконує ідемпотентне приймання пакетів подій, автопідстановку тегів за правилами жестів, перевірку згоди на обробку даних ШІ, а також експорт і каскадне видалення даних.
+    • Репозиторій забезпечує зв’язок об’єктної моделі Java з реляційними таблицями PostgreSQL через Spring Data JPA (Hibernate).
+    • Планувальник періодично видаляє застарілі сирі записи подій відповідно до налаштованого користувачем терміну зберігання.
+2.2 UML-діаграма прецедентів
+Для формалізації функціональних вимог до серверної частини розроблено UML-діаграму прецедентів. Вона визначає взаємодію чотирьох акторів із системою:
+    • Користувач - реєструється та входить у систему, керує профілем і параметрами ШІ, прив’язує браслет, налаштовує відповідність жестів тегам, переглядає та підтверджує події, додає нотатки, генерує щоденні зведення, керує нагадуваннями, експортує або видаляє власні дані.
+    • IoT-браслет - виконує пакетну синхронізацію накопичених часових міток подій та показників акселерометра (IMU).
+    • Планувальник автоматично очищує застарілі сирі дані за розкладом.
+    • Адміністратор переглядає системну статистику та керує статусом активності облікових записів.
+
+2.3 Опис бази даних
+Для надійного збереження даних обрано реляційну СУБД PostgreSQL 16. Схему бази даних приведено до третьої нормальної форми, вона складається з 9 таблиць:
+    • users - облікові записи користувачів (пошта, геш пароля BCrypt, ім’я, роль, часовий пояс, локаль, статус активності);
+    • user_privacy_settings - налаштування приватності (згода на передачу даних до LLM, термін зберігання сирих подій у днях, автовидалення);
+    • user_llm_profiles - персональні інструкції користувача для ШІ та бажаний час формування щоденного зведення;
+    • devices - зареєстровані IoT-браслети користувача (унікальний апаратний ідентифікатор device_uid, назва, версія прошивки, час останньої синхронізації);
+    • gesture_mappings - правила зіставлення типу жесту та контекстного режиму з тегом за замовчуванням;
+    • events - зафіксовані події з браслета (час події occurred_at, тип жесту, контекст, телеметрія акселерометра у форматі JSONB, запропонований і підтверджений теги, статус обробки);
+    • notes - текстові та розпізнані голосові нотатки користувача, опціонально прив’язані до події;
+    • daily_summaries - сформовані щоденні аналітичні підсумки дня та загальний емоційний фон;
+    • reminder_drafts - чернетки нагадувань, виокремлені під час аналізу подій і нотаток.
+Версіонування та автоматичне розгортання структури таблиць, індексів і зовнішніх ключів реалізовано за допомогою міграцій Flyway.
+2.4 ER-діаграма
+Концептуальна модель даних відображає сутності предметної області та зв’язки між ними:
+    • таблиця users має зв’язок один-до-одного (1:1) із таблицями user_privacy_settings та user_llm_profiles;
+    • таблиця users має зв’язок один-до-багатьох (1:N) із таблицями devices, gesture_mappings, events, notes, daily_summaries та reminder_drafts;
+    • таблиця devices пов’язана як один-до-багатьох (1:N) із таблицею events;
+    • таблиця events має опціональний зв’язок (1:0..1) із таблицею notes;
+    • таблиця daily_summaries пов’язана як один-до-багатьох (1:N) із таблицею reminder_drafts.
+
+2.5 Фізична модель бази даних
+На основі ER-діаграми побудовано фізичну модель бази даних у середовищі PostgreSQL. Для всіх первинних ключів використано тип UUID, для часових міток TIMESTAMPTZ (зберігання в UTC), а для телеметрії датчиків JSONB.
+2.6 Специфікація REST API та приклади коду
+Прикладний програмний інтерфейс серверної частини побудовано за стилем REST із базовим префіксом /api/v1 та обміном даними у форматі JSON. Захищені маршрути вимагають передачі токена в заголовку Authorization: Bearer <JWT>;. Інтерактивна специфікація API автоматично генерується за стандартом OpenAPI 3.0. Перелік точок входу наведено в таблиці.
+Метод
+Маршрут (/api/v1/...)
+Призначення
+Вхідні дані
+Коди відповіді
+POST
+/auth/register
+Реєстрація користувача та ініціалізація профілю
+JSON: email, password, fullName, timezone, locale
+201 Created, 400 Bad Request
+POST
+/auth/login
+Вхід у систему та отримання JWT-токена
+JSON: email, password
+200 OK, 401 Unauthorized
+GET
+/users/me
+Отримання профілю поточного користувача
+Заголовок Authorization: Bearer
+200 OK, 403 Forbidden
+PUT
+/users/me
+Оновлення імені, часового поясу та локалі
+JSON: fullName, timezone, locale
+200 OK, 400 Bad Request
+GET / PUT
+/users/me/llm-profile
+Перегляд і зміна інструкцій та часу зведення ШІ
+JSON: customInstruction, summaryTime
+200 OK, 400 Bad Request
+POST / GET
+/devices
+Реєстрація браслета та список пристроїв
+JSON: deviceUid, deviceName, firmwareVersion
+201 Created, 200 OK
+DELETE
+/devices/{id}
+Відв’язка IoT-браслета
+Path: id (UUID)
+204 No Content, 404 Not Found
+GET / POST
+/mappings
+Отримання та створення правил відповідності жестів
+JSON: gestureType, contextMode, defaultTag
+200 OK, 400 Bad Request
+DELETE
+/mappings/{id}
+Видалення правила прив’язки жесту
+Path: id (UUID)
+204 No Content, 404 Not Found
+POST
+/events/batch
+Пакетна синхронізація подій із буфера браслета
+JSON: deviceUid, events[]
+200 OK, 404 Not Found
+GET
+/events
+Отримання стрічки подій із фільтрацією
+Query: date, tag, status, gestureType
+200 OK
+GET
+/events/pending
+Отримання непідтверджених подій (PENDING)
+Заголовок Authorization: Bearer
+200 OK
+PATCH
+/events/{id}/confirm
+Підтвердження або зміна тегу події
+Path: id (UUID); Query: tag (опц.)
+200 OK, 400 Bad Request
+PATCH
+/events/{id}/reject
+Відхилення хибного спрацювання датчика
+Path: id (UUID)
+204 No Content, 404 Not Found
+DELETE
+/events/{id}
+Видалення події з бази даних
+Path: id (UUID)
+204 No Content, 404 Not Found
+POST / GET
+/notes
+Створення та пошук текстових/голосових нотаток
+JSON: eventId, contentText, sourceType; Query: date, query
+201 Created, 200 OK
+DELETE
+/notes/{id}
+Видалення нотатки
+Path: id (UUID)
+204 No Content, 404 Not Found
+POST
+/summaries/generate
+Генерація щоденного підсумку та нагадувань ШІ
+Query: date (YYYY-MM-DD)
+200 OK, 403 Forbidden
+GET
+/summaries/{date}
+Отримання сформованого зведення за дату
+Path: date (YYYY-MM-DD)
+200 OK, 404 Not Found
+GET / PATCH
+/reminders, /reminders/{id}
+Перегляд і підтвердження/відхилення чернеток нагадувань
+Query: status (DRAFT, CONFIRMED, DISMISSED)
+200 OK, 400 Bad Request
+GET / PUT
+/privacy/settings
+Перегляд і зміна політики приватності (згода на ШІ)
+JSON: llmConsent, retentionDays, autoDeleteRaw
+200 OK
+GET
+/privacy/export
+Повний експорт усіх даних користувача у форматі JSON
+Заголовок Authorization: Bearer
+200 OK
+DELETE
+/privacy/purge
+Безповоротне видалення облікового запису та даних
+Заголовок Authorization: Bearer
+204 No Content
+GET / PATCH
+/admin/stats, /admin/users/{id}/status
+Статистика платформи та керування користувачами (ADMIN)
+Path: id (UUID); Query: active (boolean)
+200 OK, 403 Forbidden
+Нижче наведено приклади програмної реалізації REST-контролерів для обробки подій із браслета та керування налаштуваннями приватності й експортом даних.
+REST-контролер обробки подій із браслета:
+package com.diary.backend.controller;
+
+import com.diary.backend.dto.request.BatchEventRequest;
+import com.diary.backend.dto.request.EventFilter;
+import com.diary.backend.dto.response.BatchSyncResponse;
+import com.diary.backend.dto.response.EventResponse;
+import com.diary.backend.service.EventService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springdoc.core.annotations.ParameterObject;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/v1/events")
+@RequiredArgsConstructor
+@Tag(name = "Події та таймстампи")
+public class EventController {
+
+    private final EventService eventService;
+
+    @PostMapping("/batch")
+    @Operation(summary = "Пакетна синхронізація подій із буфера браслета")
+    public ResponseEntity<BatchSyncResponse> syncBatchEvents(@Valid @RequestBody BatchEventRequest request) {
+        return ResponseEntity.ok(eventService.syncBatchEvents(request));
+    }
+
+    @GetMapping
+    @Operation(summary = "Отримати стрічку подій із фільтрацією")
+    public ResponseEntity<List<EventResponse>> getEvents(@ParameterObject @ModelAttribute EventFilter filter) {
+        return ResponseEntity.ok(eventService.getEvents(filter));
+    }
+
+    @PatchMapping("/{id}/confirm")
+    @Operation(summary = "Підтвердити або змінити тег події")
+    public ResponseEntity<EventResponse> confirmEvent(
+            @PathVariable UUID id,
+            @RequestParam(required = false) String tag) {
+        return ResponseEntity.ok(eventService.confirmEvent(id, tag));
+    }
+
+    @PatchMapping("/{id}/reject")
+    @Operation(summary = "Відхилити хибну фіксацію жесту")
+    public ResponseEntity<Void> rejectEvent(@PathVariable UUID id) {
+        eventService.rejectEvent(id);
+        return ResponseEntity.noContent().build();
+    }
+}
+REST-контролер приватності та прав GDPR:
+package com.diary.backend.controller;
+
+import com.diary.backend.dto.request.PrivacySettingsRequest;
+import com.diary.backend.dto.response.FullUserExportResponse;
+import com.diary.backend.dto.response.PrivacySettingsResponse;
+import com.diary.backend.service.PrivacyService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/v1/privacy")
+@RequiredArgsConstructor
+@Tag(name = "Приватність та GDPR")
+public class PrivacyController {
+
+    private final PrivacyService privacyService;
+
+    @GetMapping("/settings")
+    @Operation(summary = "Отримати налаштування приватності")
+    public ResponseEntity<PrivacySettingsResponse> getSettings() {
+        return ResponseEntity.ok(privacyService.getSettings());
+    }
+
+    @PutMapping("/settings")
+    @Operation(summary = "Оновити політику приватності")
+    public ResponseEntity<PrivacySettingsResponse> updateSettings(@Valid @RequestBody PrivacySettingsRequest request) {
+        return ResponseEntity.ok(privacyService.updateSettings(request));
+    }
+
+    @GetMapping("/export")
+    @Operation(summary = "Експортувати всі дані користувача у JSON")
+    public ResponseEntity<FullUserExportResponse> exportAllUserData() {
+        return ResponseEntity.ok(privacyService.exportAllUserData());
+    }
+
+    @DeleteMapping("/purge")
+    @Operation(summary = "Безповоротно видалити обліковий запис і дані")
+    public ResponseEntity<Void> purgeAccount() {
+        privacyService.purgeCurrentUserAccount();
+        return ResponseEntity.noContent().build();
+    }
+}
+2.7 Зв’язок сервера з базою даних та приклади коду репозиторіїв
+Взаємодія серверної частини з СУБД PostgreSQL реалізована засобами об’єктно-реляційного відображення на основі Spring Data JPA та провайдера Hibernate. Підключення до бази даних налаштовується через пул з’єднань HikariCP у файлі конфігурації application.yml, а цілісність схеми під час запуску перевіряється за допомогою міграцій Flyway та параметра spring.jpa.hibernate.ddl-auto=validate.
+Кожній таблиці бази даних відповідає JPA-сутність, у якій зв’язки між таблицями описуються анотаціями @ManyToOne та @OneToOne, а неструктуровані показники акселерометра відображаються у тип JSONB за допомогою @JdbcTypeCode(SqlTypes.JSON). Для виконання операцій пошуку, фільтрації, збереження та видалення даних створено типізовані інтерфейси-репозиторії, успадковані від JpaRepository, які автоматично генерують параметризовані SQL-запити.
+JPA-сутність події з браслета:
+package com.diary.backend.entity;
+
+import com.diary.backend.entity.enums.ContextMode;
+import com.diary.backend.entity.enums.EventStatus;
+import com.diary.backend.entity.enums.GestureType;
+import jakarta.persistence.*;
+import lombok.*;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+
+import java.time.Instant;
+import java.util.Map;
+import java.util.UUID;
+
+@Entity
+@Table(name = "events")
+@Getter @Setter @NoArgsConstructor @AllArgsConstructor @Builder
+public class Event {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.UUID)
+    private UUID id;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "user_id", nullable = false)
+    private User user;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "device_id", nullable = false)
+    private Device device;
+
+    @Column(name = "occurred_at", nullable = false)
+    private Instant occurredAt;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "gesture_type", nullable = false, length = 32)
+    private GestureType gestureType;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "context_mode", nullable = false, length = 32)
+    private ContextMode contextMode;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "imu_data", columnDefinition = "jsonb")
+    private Map<String, Object> imuData;
+
+    @Column(name = "suggested_tag", length = 64)
+    private String suggestedTag;
+
+    @Column(name = "confirmed_tag", length = 64)
+    private String confirmedTag;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private EventStatus status;
+
+    @Column(name = "created_at", nullable = false)
+    private Instant createdAt;
+}
+Репозиторій подій:
+package com.diary.backend.repository;
+
+import com.diary.backend.entity.Event;
+import com.diary.backend.entity.enums.EventStatus;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+public interface EventRepository extends JpaRepository<Event, UUID> {
+
+    boolean existsByDeviceIdAndOccurredAt(UUID deviceId, Instant occurredAt);
+
+    List<Event> findAllByUserIdOrderByOccurredAtDesc(UUID userId);
+
+    List<Event> findAllByUserIdAndOccurredAtBetweenOrderByOccurredAtAsc(
+            UUID userId, Instant start, Instant end);
+
+    List<Event> findAllByUserIdAndStatusOrderByOccurredAtDesc(UUID userId, EventStatus status);
+
+    Optional<Event> findByIdAndUserId(UUID id, UUID userId);
+
+    @Modifying
+    @Query("DELETE FROM Event e WHERE e.user.id = :userId AND e.occurredAt < :cutoff")
+    int deleteOlderThan(@Param("userId") UUID userId, @Param("cutoff") Instant cutoff);
+}
+Репозиторій нотаток:
+package com.diary.backend.repository;
+
+import com.diary.backend.entity.Note;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+public interface NoteRepository extends JpaRepository<Note, UUID> {
+
+    List<Note> findAllByUserIdOrderByCreatedAtDesc(UUID userId);
+
+    List<Note> findAllByUserIdAndCreatedAtBetweenOrderByCreatedAtAsc(
+            UUID userId, Instant start, Instant end);
+
+    List<Note> findAllByUserIdAndContentTextContainingIgnoreCaseOrderByCreatedAtDesc(
+            UUID userId, String query);
+
+    Optional<Note> findByIdAndUserId(UUID id, UUID userId);
+}
+Репозиторій правил відповідності жестів:
+package com.diary.backend.repository;
+
+import com.diary.backend.entity.GestureMapping;
+import com.diary.backend.entity.enums.ContextMode;
+import com.diary.backend.entity.enums.GestureType;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+public interface GestureMappingRepository extends JpaRepository<GestureMapping, UUID> {
+
+    List<GestureMapping> findAllByUserId(UUID userId);
+
+    Optional<GestureMapping> findByUserIdAndGestureTypeAndContextMode(
+            UUID userId, GestureType gestureType, ContextMode contextMode);
+
+    Optional<GestureMapping> findByIdAndUserId(UUID id, UUID userId);
+3 ВИСНОВКИ
+У ході виконання лабораторної роботи спроєктовано та реалізовано серверну частину програмної системи ведення персонального щоденника подій із добровільного браслета. Побудовано UML-діаграму прецедентів, розроблено концептуальну ER-модель та фізичну структуру бази даних із 9 таблиць у СУБД PostgreSQL, реалізовано REST API із підтримкою JWT-автентифікації та налаштовано взаємодію сервера з базою даних за допомогою Spring Data JPA.
