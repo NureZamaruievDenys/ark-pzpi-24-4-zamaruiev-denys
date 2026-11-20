@@ -1,0 +1,37 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: personal-diary-backend
+  datasource:
+    url: jdbc:postgresql://localhost:5432/personal_diary
+    username: diary_user
+    password: diary_password
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+app:
+  jwt:
+    secret: cGVyc29uYWwtZGlhcnktc2VjcmV0LWtleS1mb3Itand0LXRva2VuLTIwMjY=
+    expiration-ms: 86400000 # 24 часа
+  llm:
+    mode: mock
+    api-url: https://api.openai.com/v1/chat/completions
+    api-key: ${LLM_API_KEY:dummy-key}
+    model: gpt-4o-mini
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
