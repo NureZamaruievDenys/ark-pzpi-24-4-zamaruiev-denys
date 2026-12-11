@@ -1,1 +1,593 @@
+﻿Міністерство освіти і науки України
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Кафедра програмної інженерії
+ЗВІТ
+до лабораторної роботи №3
+з дисципліни «Аналіз та рефакторинг коду»
+на тему «Розробка бізнес-логіки та функцій адміністрування серверної частини програмної системи»
 
+
+
+
+Виконав:
+	ст. гр. ПЗПІ-24-4
+Замаруєв Денис
+	Перевірив:
+	асистент кафедри ПІ
+Дашенков Дмитро Сергійович
+	Харків 2026
+1 МЕТА РОБОТИ
+Метою лабораторної роботи є розроблення та вдосконалення бізнес-логіки серверної частини програмної системи ведення персонального щоденника подій із добровільного браслета із застосуванням математичних методів оброблення телеметричних та поведінкових даних, реалізація вбудованих засобів адміністрування, резервного копіювання та обслуговування системи, забезпечення підтримки інтернаціоналізації й локалізації, а також побудова UML-діаграм діяльності та взаємодії серверної частини.
+2 ХІД РОБОТИ
+2.1 Опис інженерних рішень
+У межах виконання лабораторної роботи №3 серверну частину програмної системи, побудовану на базі Java, Spring Boot та PostgreSQL, розширено модулями математичного аналізу даних, адміністрування платформи та багатомовної локалізації прикладного програмного інтерфейсу (REST API). Загальну архітектуру доповнено такими інженерними рішеннями:
+– математична фільтрація телеметрії IMU: обчислення модуля вектора прискорення акселерометра браслета, оцінювання впевненості розпізнавання жесту та автоматичне відсіювання випадкових фонових коливань у статус REJECTED під час пакетної синхронізації;
+– аналітична модель оцінювання дня: агрегування підтверджених подій, інтервалів фокусу, балансу робочого часу й відпочинку та емоційної тональності нотаток у єдиний індекс дня за 100-бальною шкалою з автоматичним формуванням чернеток нагадувань;
+– адміністрування та обслуговування системи: розширення контролера й сервісу адміністратора функціями моніторингу статистики підтвердження подій, керування статусом і ролями користувачів із захистом від самоблокування, резервного копіювання правил мапінгу жестів, ручного запуску очищення застарілих даних та аудиту параметрів безпеки;
+– інтернаціоналізація та локалізація: налаштування резолвера локалей AcceptHeaderLocaleResolver (підтримка мов uk та en), файлів ресурсів messages_uk.properties і messages_en.properties, локалізованого перехоплювача помилок GlobalExceptionHandler та переведення локального часу користувача в UTC під час побудови добових звітів.
+2.2 Математичні моделі та програмна реалізація бізнес-логіки
+Першим компонентом математичної обробки даних є аналізатор сигналів інерціального вимірювального блока (IMU) акселерометра браслета. Під час надходження кожного елемента пакету подій від браслета сервер обчислює евклідову норму вектора прискорення за трьома осями координат:
+|a| = √(ax² + ay² + az²)
+	(2.1)
+	де ax, ay, az - проєкції прискорення за осями датчика браслета (у одиницях прискорення вільного падіння g). Для динамічного жесту струшування (SHAKE) застосовується порогова фільтрація фонового шуму: якщо обчислене значення |a| є меншим за поріг 1.15g, фіксація класифікується як випадкове хибне спрацювання (noiseSuspected = true) та автоматично переводиться у статус REJECTED без потрапляння до черги ручного підтвердження користувачем. Додатково обчислюється нормалізований індекс впевненості розпізнавання жесту C ∈ [0; 1] з урахуванням амплітуди прискорення та тривалості утримання для жесту тривалого натискання (LONG_PRESS):
+C = 0.7 · min(1.0, |a| / a_high) + 0.3 · f_dur
+	(2.2)
+	де a_high = 1.65g — опорний рівень високої амплітуди сигналу, а f_dur — коефіцієнт тривалості (для LONG_PRESS дорівнює min(1.0, durationMs / 800.0), для інших жестів — 1.0). Розраховані метрики зберігаються у JSONB-полі imu_data запису події.
+Сервіс математичного аналізу сигналів акселерометра (ImuSignalAnalyzerService.java):
+package com.diary.backend.service;
+
+import com.diary.backend.entity.enums.GestureType;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import java.util.Map;
+
+@Service
+public class ImuSignalAnalyzerService {
+
+   @Value("${app.imu.noise-threshold-g:1.15}")
+   private double noiseThresholdG;
+
+   @Value("${app.imu.high-confidence-g:1.65}")
+   private double highConfidenceG;
+
+   public record ImuAnalysisResult(
+           double accelerationMagnitudeG,
+           double confidenceScore,
+           boolean noiseSuspected
+   ) {}
+
+   public ImuAnalysisResult analyze(GestureType gestureType, Map<String, Object> imuData) {
+       if (imuData == null || imuData.isEmpty()) {
+           return new ImuAnalysisResult(1.0, 0.75, false);
+       }
+       double ax = extractDouble(imuData, "ax", 0.0);
+       double ay = extractDouble(imuData, "ay", 0.0);
+       double az = extractDouble(imuData, "az", 1.0);
+       double durationMs = extractDouble(imuData, "durationMs", 250.0);
+
+       double magnitude = Math.sqrt(ax * ax + ay * ay + az * az);
+       boolean isNoise = (gestureType == GestureType.SHAKE) && (magnitude < noiseThresholdG);
+
+       double amplitudeFactor = Math.min(1.0, magnitude / highConfidenceG);
+       double durationFactor = (gestureType == GestureType.LONG_PRESS)
+               ? Math.min(1.0, durationMs / 800.0)
+               : 1.0;
+
+       double confidence = Math.round((0.7 * amplitudeFactor + 0.3 * durationFactor) * 100.0) / 100.0;
+       double roundedMagnitude = Math.round(magnitude * 1000.0) / 1000.0;
+       return new ImuAnalysisResult(roundedMagnitude, confidence, isNoise);
+   }
+
+   private double extractDouble(Map<String, Object> map, String key, double defaultValue) {
+       Object val = map.get(key);
+       if (val instanceof Number number) return number.doubleValue();
+       if (val instanceof String str) {
+           try { return Double.parseDouble(str); } catch (NumberFormatException ignored) {}
+       }
+       return defaultValue;
+   }
+}
+Інтеграцію математичного аналізу телеметрії у процес пакетної синхронізації подій із буфера браслета реалізовано у методі syncBatchEvents сервісу EventService:
+Оновлений метод пакетної синхронізації подій (EventService.java):
+package com.diary.backend.service;
+
+import com.diary.backend.dto.request.BatchEventRequest;
+import com.diary.backend.dto.response.BatchSyncResponse;
+import com.diary.backend.dto.response.EventResponse;
+import com.diary.backend.entity.*;
+import com.diary.backend.entity.enums.EventStatus;
+import com.diary.backend.exception.ResourceNotFoundException;
+import com.diary.backend.repository.*;
+import com.diary.backend.security.SecurityUtils;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.Instant;
+import java.util.*;
+
+@Service
+@RequiredArgsConstructor
+public class EventService {
+
+   private final DeviceRepository deviceRepository;
+   private final EventRepository eventRepository;
+   private final GestureMappingRepository mappingRepository;
+   private final ImuSignalAnalyzerService imuAnalyzer;
+
+   @Transactional
+   public BatchSyncResponse syncBatchEvents(BatchEventRequest request) {
+       UUID userId = SecurityUtils.getCurrentUserId();
+       Device device = deviceRepository.findByDeviceUidAndUserId(request.deviceUid(), userId)
+               .orElseThrow(() -> new ResourceNotFoundException("error.device.not_found"));
+
+       int accepted = 0;
+       int duplicates = 0;
+
+       for (BatchEventRequest.SingleEventItem item : request.events()) {
+           if (eventRepository.existsByDeviceIdAndOccurredAt(device.getId(), item.occurredAt())) {
+               duplicates++;
+               continue;
+           }
+
+           var analysis = imuAnalyzer.analyze(item.gestureType(), item.imuData());
+           Map<String, Object> enrichedImu = new LinkedHashMap<>();
+           if (item.imuData() != null) {
+               enrichedImu.putAll(item.imuData());
+           }
+           enrichedImu.put("accelerationMagnitudeG", analysis.accelerationMagnitudeG());
+           enrichedImu.put("confidenceScore", analysis.confidenceScore());
+           enrichedImu.put("noiseSuspected", analysis.noiseSuspected());
+
+           String suggestedTag = mappingRepository
+                   .findByUserIdAndGestureTypeAndContextMode(userId, item.gestureType(), item.contextMode())
+                   .map(GestureMapping::getDefaultTag)
+                   .orElse(null);
+
+           EventStatus initialStatus = analysis.noiseSuspected()
+                   ? EventStatus.REJECTED
+                   : EventStatus.PENDING;
+
+           Event event = Event.builder()
+                   .user(device.getUser())
+                   .device(device)
+                   .occurredAt(item.occurredAt())
+                   .gestureType(item.gestureType())
+                   .contextMode(item.contextMode())
+                   .imuData(enrichedImu)
+                   .suggestedTag(suggestedTag)
+                   .status(initialStatus)
+                   .createdAt(Instant.now())
+                   .build();
+
+           eventRepository.save(event);
+           accepted++;
+       }
+
+       device.setLastSyncAt(Instant.now());
+       deviceRepository.save(device);
+       return new BatchSyncResponse(request.events().size(), accepted, duplicates);
+   }
+}
+Другим компонентом бізнес-логіки є математична модель оцінювання денного балансу продуктивності та емоційного стану користувача (Day Wellness & Focus Score). Модель обробляє підтверджені події (CONFIRMED) та нотатки користувача за обрану добу й обчислює середній часовий інтервал фокусу між послідовними подіями, коефіцієнт рівноваги між робочим навантаженням W та активностями відновлення R, а також нормалізований показник емоційної тональності нотаток S_norm:
+B = 1 − |W − R| / max(1, W + R)
+	(2.3)
+	Інтегральний індекс якості та збалансованості дня I_day обчислюється за 100-бальною шкалою як зважена сума активності, балансу праці й відпочинку та емоційного фону:
+I_day = 40 · min(1.0, N / 8.0) + 35 · B + 25 · S_norm
+	(2.4)
+	де N — кількість підтверджених подій за добу. За значеннями I_day та S_norm система класифікує стан дня (PRODUCTIVE_AND_BALANCED, MODERATE_FOCUS, HIGH_STRESS_DETECTED або LOW_ACTIVITY), а у разі зниження індексу нижче 55.0 балів автоматично створює чернетку відновлювального нагадування.
+Сервіс аналітики продуктивності та емоційного балансу дня (WellnessAnalyticsService.java):
+package com.diary.backend.service;
+
+import com.diary.backend.entity.Event;
+import com.diary.backend.entity.Note;
+import com.diary.backend.entity.enums.ContextMode;
+import com.diary.backend.entity.enums.EventStatus;
+import org.springframework.stereotype.Service;
+import java.time.Duration;
+import java.util.Comparator;
+import java.util.List;
+
+@Service
+public class WellnessAnalyticsService {
+
+   public record DailyMetrics(
+           int totalConfirmedEvents,
+           long workEvents,
+           long restAndHealthEvents,
+           double averageFocusIntervalMinutes,
+           double wellnessScore,
+           String computedMood
+   ) {}
+
+   public DailyMetrics calculateDailyMetrics(List<Event> events, List<Note> notes) {
+       List<Event> confirmed = events.stream()
+               .filter(e -> e.getStatus() == EventStatus.CONFIRMED)
+               .sorted(Comparator.comparing(Event::getOccurredAt))
+               .toList();
+
+       int total = confirmed.size();
+       long workCount = confirmed.stream()
+               .filter(e -> e.getContextMode() == ContextMode.WORK)
+               .count();
+       long recoveryCount = confirmed.stream()
+               .filter(e -> e.getContextMode() == ContextMode.REST || e.getContextMode() == ContextMode.HEALTH)
+               .count();
+
+       double avgIntervalMin = 0.0;
+       if (confirmed.size() > 1) {
+           long totalSeconds = 0;
+           for (int i = 1; i < confirmed.size(); i++) {
+               totalSeconds += Duration.between(
+                       confirmed.get(i - 1).getOccurredAt(),
+                       confirmed.get(i).getOccurredAt()
+               ).getSeconds();
+           }
+           avgIntervalMin = Math.round(((totalSeconds / 60.0) / (confirmed.size() - 1)) * 10.0) / 10.0;
+       }
+
+       double balanceRatio = (workCount + recoveryCount) == 0
+               ? 0.5
+               : 1.0 - ((double) Math.abs(workCount - recoveryCount) / (workCount + recoveryCount));
+
+       double sentimentSum = notes.stream().mapToDouble(this::mapSentimentWeight).sum();
+       double normalizedSentiment = notes.isEmpty()
+               ? 0.5
+               : Math.max(0.0, Math.min(1.0, 0.5 + (sentimentSum / (2.0 * notes.size()))));
+
+       double activityComponent = Math.min(1.0, total / 8.0) * 40.0;
+       double balanceComponent = balanceRatio * 35.0;
+       double sentimentComponent = normalizedSentiment * 25.0;
+       double score = Math.round((activityComponent + balanceComponent + sentimentComponent) * 10.0) / 10.0;
+
+       String mood = classifyMood(score, normalizedSentiment);
+       return new DailyMetrics(total, workCount, recoveryCount, avgIntervalMin, score, mood);
+   }
+
+   private double mapSentimentWeight(Note note) {
+       if (note.getSentiment() == null) return 0.0;
+       return switch (note.getSentiment().toUpperCase()) {
+           case "POSITIVE" -> 1.0;
+           case "NEGATIVE", "STRESS" -> -1.0;
+           default -> 0.0;
+       };
+   }
+
+   private String classifyMood(double score, double sentiment) {
+       if (score >= 75.0 && sentiment >= 0.6) return "PRODUCTIVE_AND_BALANCED";
+       if (score >= 55.0) return "MODERATE_FOCUS";
+       if (sentiment < 0.35) return "HIGH_STRESS_DETECTED";
+       return "LOW_ACTIVITY";
+   }
+}
+Розраховані метрики використовуються у сервісі SummaryService після перевірки явної згоди користувача на обробку даних (llmConsent) та переведення меж доби з часового поясу користувача в UTC:
+Сервіс формування щоденних аналітичних підсумків (SummaryService.java):
+package com.diary.backend.service;
+
+import com.diary.backend.dto.response.DailySummaryResponse;
+import com.diary.backend.entity.*;
+import com.diary.backend.entity.enums.ReminderStatus;
+import com.diary.backend.exception.ConsentRequiredException;
+import com.diary.backend.exception.ResourceNotFoundException;
+import com.diary.backend.repository.*;
+import com.diary.backend.security.SecurityUtils;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.*;
+import java.util.*;
+
+@Service
+@RequiredArgsConstructor
+public class SummaryService {
+
+   private final UserRepository userRepository;
+   private final UserPrivacySettingsRepository privacyRepository;
+   private final UserLlmProfileRepository llmProfileRepository;
+   private final EventRepository eventRepository;
+   private final NoteRepository noteRepository;
+   private final DailySummaryRepository summaryRepository;
+   private final ReminderDraftRepository reminderRepository;
+   private final WellnessAnalyticsService analyticsService;
+
+   @Transactional
+   public DailySummaryResponse generateDailySummary(LocalDate date) {
+       UUID userId = SecurityUtils.getCurrentUserId();
+       UserPrivacySettings privacy = privacyRepository.findById(userId)
+               .orElseThrow(() -> new ResourceNotFoundException("error.user.not_found"));
+
+       if (!privacy.isLlmConsent()) {
+           throw new ConsentRequiredException("error.privacy.no_consent");
+       }
+
+       User user = userRepository.findById(userId)
+               .orElseThrow(() -> new ResourceNotFoundException("error.user.not_found"));
+
+       ZoneId zone = ZoneId.of(user.getTimezone());
+       Instant startUtc = date.atStartOfDay(zone).toInstant();
+       Instant endUtc = date.plusDays(1).atStartOfDay(zone).toInstant();
+
+       List<Event> dayEvents = eventRepository
+               .findAllByUserIdAndOccurredAtBetweenOrderByOccurredAtAsc(userId, startUtc, endUtc);
+       List<Note> dayNotes = noteRepository
+               .findAllByUserIdAndCreatedAtBetweenOrderByCreatedAtAsc(userId, startUtc, endUtc);
+
+       String customInstruction = llmProfileRepository.findById(userId)
+               .map(UserLlmProfile::getCustomInstruction)
+               .orElse("");
+
+       var metrics = analyticsService.calculateDailyMetrics(dayEvents, dayNotes);
+       String summaryText = String.format(
+               Locale.US,
+               "Дата: %s | Підтверджених подій: %d (Робота: %d, Відновлення: %d) | " +
+               "Середній інтервал фокусу: %.1f хв | Індекс балансу дня: %.1f/100 (%s). " +
+               "Оброблено нотаток: %d. %s",
+               date, metrics.totalConfirmedEvents(), metrics.workEvents(),
+               metrics.restAndHealthEvents(), metrics.averageFocusIntervalMinutes(),
+               metrics.wellnessScore(), metrics.computedMood(), dayNotes.size(),
+               customInstruction.isBlank() ? "" : "Контекст користувача: " + customInstruction
+       ).trim();
+
+       DailySummary summary = summaryRepository.findByUserIdAndSummaryDate(userId, date)
+               .orElseGet(() -> DailySummary.builder().user(user).summaryDate(date).build());
+
+       summary.setSummaryText(summaryText);
+       summary.setOverallMood(metrics.computedMood());
+       summary.setGeneratedAt(Instant.now());
+       summary = summaryRepository.save(summary);
+
+       List<ReminderDraft> drafts = new ArrayList<>();
+       if (metrics.wellnessScore() < 55.0) {
+           ReminderDraft draft = ReminderDraft.builder()
+                   .user(user)
+                   .summary(summary)
+                   .title("Запланувати відновлювальну перерву на завтра")
+                   .suggestedTime(date.plusDays(1).atTime(10, 0).atZone(zone).toInstant())
+                   .status(ReminderStatus.DRAFT)
+                   .build();
+           drafts.add(reminderRepository.save(draft));
+       }
+       return DailySummaryResponse.from(summary, drafts);
+   }
+}
+2.3 Засоби адміністрування, локалізації та специфікація REST API
+Для керування системою, моніторингу активності та обслуговування бази даних реалізовано модуль адміністрування, доступний виключно користувачам із роллю ROLE_ADMIN. Специфікацію нових та оновлених маршрутів REST API наведено у таблиці 2.1.
+Таблиця 2.1 – Специфікація нових та оновлених точок входу REST API (ЛБ3)
+Метод
+	Маршрут (/api/v1/...)
+	Призначення
+	Вхідні дані
+	Коди відповіді
+	POST
+	/events/batch
+	Пакетна синхронізація подій із фільтрацією шуму IMU
+	JSON: deviceUid, events[] (ax, ay, az, durationMs)
+	200 OK, 404 Not Found
+	POST
+	/summaries/generate
+	Розрахунок індексу балансу дня та генерація зведення
+	Query: date (YYYY-MM-DD); Header: Accept-Language
+	200 OK, 403 Forbidden
+	GET
+	/admin/stats
+	Отримання зведеної статистики та частки підтверджених подій
+	Header: Authorization: Bearer (ROLE_ADMIN)
+	200 OK, 403 Forbidden
+	PATCH
+	/admin/users/{id}/status
+	Блокування або розблокування облікового запису користувача
+	Path: id (UUID); Query: active (boolean)
+	200 OK, 400 Bad Request
+	PATCH
+	/admin/users/{id}/role
+	Зміна ролі доступу користувача (USER / ADMIN)
+	Path: id (UUID); Query: role (Role)
+	200 OK, 404 Not Found
+	GET
+	/admin/backup/export
+	Експорт резервної копії правил конфігурації у JSON
+	Header: Authorization: Bearer (ROLE_ADMIN)
+	200 OK, 403 Forbidden
+	POST
+	/admin/maintenance/cleanup
+	Примусове очищення застарілих сирих подій за політикою GDPR
+	Header: Authorization: Bearer (ROLE_ADMIN)
+	200 OK, 403 Forbidden
+	GET
+	/admin/security/audit
+	Аудит параметрів безпеки JWT, TLS та статистики згоди
+	Header: Authorization: Bearer (ROLE_ADMIN)
+	200 OK, 403 Forbidden
+	Нижче наведено програмну реалізацію сервісу та REST-контролера адміністрування системи:
+Сервіс адміністрування та обслуговування системи (AdminService.java):
+package com.diary.backend.service;
+
+import com.diary.backend.dto.response.*;
+import com.diary.backend.entity.User;
+import com.diary.backend.entity.enums.EventStatus;
+import com.diary.backend.entity.enums.Role;
+import com.diary.backend.exception.BadRequestException;
+import com.diary.backend.exception.ResourceNotFoundException;
+import com.diary.backend.repository.*;
+import com.diary.backend.scheduler.DataRetentionScheduler;
+import com.diary.backend.security.SecurityUtils;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+@RequiredArgsConstructor
+public class AdminService {
+
+   private final UserRepository userRepository;
+   private final DeviceRepository deviceRepository;
+   private final EventRepository eventRepository;
+   private final NoteRepository noteRepository;
+   private final DailySummaryRepository summaryRepository;
+   private final GestureMappingRepository gestureMappingRepository;
+   private final UserPrivacySettingsRepository privacySettingsRepository;
+   private final DataRetentionScheduler retentionScheduler;
+
+   @Value("${app.jwt.expiration-ms:86400000}")
+   private long jwtExpirationMs;
+
+   @Transactional(readOnly = true)
+   public AdminStatsResponse getSystemStats() {
+       long totalUsers = userRepository.count();
+       long activeUsers = userRepository.countByActiveTrue();
+       long totalEvents = eventRepository.count();
+       long confirmedEvents = eventRepository.countByStatus(EventStatus.CONFIRMED);
+       long pendingEvents = eventRepository.countByStatus(EventStatus.PENDING);
+
+       double confirmationRate = totalEvents == 0
+               ? 0.0
+               : Math.round(((double) confirmedEvents / totalEvents) * 1000.0) / 10.0;
+
+       return new AdminStatsResponse(
+               totalUsers, activeUsers, deviceRepository.count(),
+               totalEvents, confirmedEvents, pendingEvents,
+               noteRepository.count(), summaryRepository.count(),
+               confirmationRate, Instant.now()
+       );
+   }
+
+   @Transactional
+   public UserProfileResponse updateUserStatus(UUID targetUserId, boolean isActive) {
+       if (targetUserId.equals(SecurityUtils.getCurrentUserId()) && !isActive) {
+           throw new BadRequestException("error.admin.self_block");
+       }
+       User user = userRepository.findById(targetUserId)
+               .orElseThrow(() -> new ResourceNotFoundException("error.user.not_found"));
+       user.setActive(isActive);
+       return UserProfileResponse.from(userRepository.save(user));
+   }
+
+   @Transactional
+   public UserProfileResponse updateUserRole(UUID targetUserId, Role newRole) {
+       User user = userRepository.findById(targetUserId)
+               .orElseThrow(() -> new ResourceNotFoundException("error.user.not_found"));
+       user.setRole(newRole);
+       return UserProfileResponse.from(userRepository.save(user));
+   }
+
+   @Transactional(readOnly = true)
+   public SystemBackupResponse exportConfigurationBackup() {
+       List<SystemBackupResponse.MappingSnapshot> mappingsSnapshot = gestureMappingRepository.findAll().stream()
+               .map(m -> new SystemBackupResponse.MappingSnapshot(
+                       m.getId(), m.getUser().getId(),
+                       m.getGestureType(), m.getContextMode(), m.getDefaultTag()
+               ))
+               .toList();
+
+       return new SystemBackupResponse(
+               "1.1.0", Instant.now(), userRepository.count(),
+               deviceRepository.count(), mappingsSnapshot.size(), mappingsSnapshot
+       );
+   }
+
+   @Transactional
+   public int triggerManualRetentionCleanup() {
+       return retentionScheduler.purgeExpiredRawEvents();
+   }
+
+   @Transactional(readOnly = true)
+   public SecurityAuditResponse getSecurityAuditStatus() {
+       long consentedUsers = privacySettingsRepository.findAll().stream()
+               .filter(s -> s.isLlmConsent())
+               .count();
+
+       return new SecurityAuditResponse(
+               "HMAC-SHA256 (HS256)", jwtExpirationMs / 1000,
+               true, true, consentedUsers, Instant.now()
+       );
+   }
+}
+REST-контролер адміністрування системи (AdminController.java):
+package com.diary.backend.controller;
+
+import com.diary.backend.dto.response.*;
+import com.diary.backend.entity.enums.Role;
+import com.diary.backend.service.AdminService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/v1/admin")
+@PreAuthorize("hasRole('ADMIN')")
+@RequiredArgsConstructor
+@Tag(name = "10. Адміністрування")
+public class AdminController {
+
+   private final AdminService adminService;
+
+   @GetMapping("/stats")
+   @Operation(summary = "Отримати зведену статистику системи")
+   public ResponseEntity<AdminStatsResponse> getSystemStats() {
+       return ResponseEntity.ok(adminService.getSystemStats());
+   }
+
+   @GetMapping("/users")
+   @Operation(summary = "Отримати список усіх зареєстрованих користувачів")
+   public ResponseEntity<List<UserProfileResponse>> getAllUsers() {
+       return ResponseEntity.ok(adminService.getAllUsers());
+   }
+
+   @PatchMapping("/users/{id}/status")
+   @Operation(summary = "Заблокувати або розблокувати користувача")
+   public ResponseEntity<UserProfileResponse> updateUserStatus(
+           @PathVariable UUID id, @RequestParam boolean active) {
+       return ResponseEntity.ok(adminService.updateUserStatus(id, active));
+   }
+
+   @PatchMapping("/users/{id}/role")
+   @Operation(summary = "Змінити роль користувача (USER / ADMIN)")
+   public ResponseEntity<UserProfileResponse> updateUserRole(
+           @PathVariable UUID id, @RequestParam Role role) {
+       return ResponseEntity.ok(adminService.updateUserRole(id, role));
+   }
+
+   @GetMapping("/backup/export")
+   @Operation(summary = "Створити резервну копію правил конфігурації та статистики")
+   public ResponseEntity<SystemBackupResponse> exportBackup() {
+       return ResponseEntity.ok(adminService.exportConfigurationBackup());
+   }
+
+   @PostMapping("/maintenance/cleanup")
+   @Operation(summary = "Примусово запустити очищення застарілих сирих подій")
+   public ResponseEntity<Map<String, Integer>> runManualCleanup() {
+       int deleted = adminService.triggerManualRetentionCleanup();
+       return ResponseEntity.ok(Map.of("deletedRawEvents", deleted));
+   }
+
+   @GetMapping("/security/audit")
+   @Operation(summary = "Аудит параметрів безпеки, JWT та GDPR-захисту")
+   public ResponseEntity<SecurityAuditResponse> getSecurityAudit() {
+       return ResponseEntity.ok(adminService.getSecurityAuditStatus());
+   }
+}
+2.4 UML-діаграма діяльності серверної частини
+Для формалізації алгоритмів виконання бізнес-логіки побудовано UML-діаграму діяльності серверної частини програмної системи (рисунок 2.1). Діаграма розподілена на три доріжки відповідальності: шар контролерів та безпеки, шар сервісів бізнес-логіки та шар репозиторіїв із системою керування базами даних PostgreSQL.
+Перший потік виконання відображає етапи пакетної синхронізації подій: перевірку JWT-токена та належності браслета користувачу, контроль ідемпотентності за парою (device_id, occurred_at), обчислення модуля вектора прискорення IMU та оцінки впевненості, автоматичне відсіювання фонового шуму у статус REJECTED або підстановку рекомендованого тегу зі статусом PENDING. Другий потік ілюструє перевірку явної згоди користувача (llm_consent), математичний розрахунок індексу балансу дня та формування підсумку й чернетки нагадування.
+  
+
+Рисунок 2.1 – UML-діаграма діяльності обробки пакету подій та генерації підсумку дня
+2.5 UML-діаграма взаємодії серверної частини
+Для деталізації послідовності обміну повідомленнями між програмними компонентами під час оброблення запитів розроблено UML-діаграму взаємодії (послідовності) серверної частини системи (рисунок 2.2). На діаграмі відображено лінії життя шести учасників взаємодії: клієнта (IoT-браслета або мобільного застосунку), фільтра автентифікації JwtAuthFilter, REST-контролера, сервісів бізнес-логіки (EventService та SummaryService), компонентів математичної аналітики (ImuSignalAnalyzerService та WellnessAnalyticsService) і репозиторіїв БД.
+Комбінований фрагмент alt на діаграмі демонструє розгалуження потоку керування під час генерації щоденного підсумку залежно від стану прапорця згоди користувача на оброблення персональних даних (llm_consent): за наявності згоди виконується обчислення метрик продуктивності та збереження зведення, а за її відсутності генерується виняток ConsentRequiredException із поверненням клієнту статусу 403 Forbidden.
+  
+
+Рисунок 2.2 – UML-діаграма взаємодії компонентів серверної частини системи
+3 ВИСНОВКИ
+У ході виконання лабораторної роботи №3 спроєктовано та реалізовано бізнес-логіку та засоби адміністрування серверної частини програмної системи ведення персонального щоденника подій із добровільного браслета. Впроваджено математичну модель оброблення телеметрії акселерометра для фільтрації фонових шумів та оцінювання достовірності розпізнавання жестів, а також алгоритм розрахунку інтегрального індексу продуктивності й емоційного балансу дня.
+Реалізовано комплекс адміністративних функцій для моніторингу статистики, керування обліковими записами та ролями користувачів, резервного копіювання конфігурації, регламентного очищення застарілих даних і аудиту параметрів безпеки. Забезпечено підтримку локалізації повідомлень українською та англійською мовами, а також побудовано UML-діаграми діяльності та взаємодії серверної частини системи.
