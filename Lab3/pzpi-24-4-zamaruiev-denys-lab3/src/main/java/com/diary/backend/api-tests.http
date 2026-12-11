@@ -1,0 +1,365 @@
+@baseUrl = http://localhost:8080/api/v1
+@testDate = 2026-11-21
+
+###############################################################################
+### 1. АВТЕНТИФІКАЦІЯ ТА ПРОФІЛЬ
+###############################################################################
+
+### 1.1. Реєстрація нового користувача (автоматично зберігає JWT-токен)
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+Accept-Language: uk
+
+{
+  "email": "denys.zamaruiev@nure.ua",
+  "password": "Password123!",
+  "fullName": "Денис Замаруєв",
+  "timezone": "Europe/Kyiv",
+  "locale": "uk"
+}
+
+> {%
+    if (response.status === 201 || response.status === 200) {
+        client.global.set("auth_token", response.body.token);
+        client.global.set("user_id", response.body.userId);
+    }
+%}
+
+### 1.2. Вхід у систему (оновлення токена)
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+Accept-Language: uk
+
+{
+  "email": "denys.zamaruiev@nure.ua",
+  "password": "Password123!"
+}
+
+> {%
+    if (response.status === 200) {
+        client.global.set("auth_token", response.body.token);
+        client.global.set("user_id", response.body.userId);
+    }
+%}
+
+### 1.3. Отримання поточного профілю користувача
+GET {{baseUrl}}/users/me
+Authorization: Bearer {{auth_token}}
+
+### 1.4. Оновлення даних профілю
+PUT {{baseUrl}}/users/me
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "fullName": "Денис Замаруєв (Студент)",
+  "timezone": "Europe/Kyiv",
+  "locale": "uk"
+}
+
+### 1.5. Налаштування персональних правил для ШІ-асистента
+PUT {{baseUrl}}/users/me/llm-profile
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "customInstruction": "Зранку подвійне натискання означає каву, а ввечері — завершення навчання. Якщо є тег #Стрес, порадь коротку перерву.",
+  "summaryTime": "22:00:00"
+}
+
+### 1.6. Перегляд налаштувань ШІ-профілю
+GET {{baseUrl}}/users/me/llm-profile
+Authorization: Bearer {{auth_token}}
+
+
+###############################################################################
+### 2. ПРИСТРОЇ (IoT-БРАСЛЕТ) ТА МАПІНГ ЖЕСТІВ
+###############################################################################
+
+### 2.1. Прив'язка IoT-браслета ESP32
+POST {{baseUrl}}/devices
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "deviceUid": "ESP32-WRIST-001",
+  "deviceName": "Браслет ESP32 v1",
+  "firmwareVersion": "1.0.4"
+}
+
+> {%
+    if (response.status === 201) {
+        client.global.set("device_id", response.body.id);
+    }
+%}
+
+### 2.2. Список прив'язаних пристроїв
+GET {{baseUrl}}/devices
+Authorization: Bearer {{auth_token}}
+
+### 2.3. Налаштування жесту 1: DOUBLE_CLICK (DEFAULT) -> #Кава
+POST {{baseUrl}}/mappings
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "gestureType": "DOUBLE_CLICK",
+  "contextMode": "DEFAULT",
+  "defaultTag": "#Кава"
+}
+
+> {%
+    if (response.status === 200) {
+        client.global.set("mapping_id", response.body.id);
+    }
+%}
+
+### 2.4. Налаштування жесту 2: SHAKE (WORK) -> #Стрес
+POST {{baseUrl}}/mappings
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "gestureType": "SHAKE",
+  "contextMode": "WORK",
+  "defaultTag": "#Стрес"
+}
+
+### 2.5. Налаштування жесту 3: SINGLE_CLICK (SPORT) -> #Сет_завершено
+POST {{baseUrl}}/mappings
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "gestureType": "SINGLE_CLICK",
+  "contextMode": "SPORT",
+  "defaultTag": "#Сет_завершено"
+}
+
+### 2.6. Перегляд усіх правил мапінгу жестів
+GET {{baseUrl}}/mappings
+Authorization: Bearer {{auth_token}}
+
+
+###############################################################################
+### 3. СИНХРОНІЗАЦІЯ ПОДІЙ ІЗ БРАСЛЕТА, IMU-АНАЛІЗ ТА ПІДТВЕРДЖЕННЯ ТЕГІВ
+###############################################################################
+
+### 3.1. Пакетне надсилання подій із локального буфера браслета (4 події: 3 валідні + 1 шумовий SHAKE)
+POST {{baseUrl}}/events/batch
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "deviceUid": "ESP32-WRIST-001",
+  "events": [
+    {
+      "occurredAt": "{{testDate}}T08:15:00Z",
+      "gestureType": "DOUBLE_CLICK",
+      "contextMode": "DEFAULT",
+      "imuData": { "ax": 0.12, "ay": 0.98, "az": -0.05, "durationMs": 280 }
+    },
+    {
+      "occurredAt": "{{testDate}}T11:30:00Z",
+      "gestureType": "SHAKE",
+      "contextMode": "WORK",
+      "imuData": { "ax": 2.45, "ay": -1.80, "az": 3.10, "durationMs": 450 }
+    },
+    {
+      "occurredAt": "{{testDate}}T16:00:00Z",
+      "gestureType": "TOUCH",
+      "contextMode": "DEFAULT",
+      "imuData": { "ax": 0.01, "ay": 0.02, "az": 1.00, "durationMs": 150 }
+    },
+    {
+      "occurredAt": "{{testDate}}T17:45:00Z",
+      "gestureType": "SHAKE",
+      "contextMode": "WORK",
+      "imuData": { "ax": 0.08, "ay": -0.05, "az": 0.96, "durationMs": 90 }
+    }
+  ]
+}
+
+### 3.2. Повторне надсилання того ж пакета (перевірка ідемпотентності — 0 збережено, 1 дублікат)
+POST {{baseUrl}}/events/batch
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "deviceUid": "ESP32-WRIST-001",
+  "events": [
+    {
+      "occurredAt": "{{testDate}}T08:15:00Z",
+      "gestureType": "DOUBLE_CLICK",
+      "contextMode": "DEFAULT"
+    }
+  ]
+}
+
+### 3.3. Отримання черги непідтверджених подій PENDING (шумовий SHAKE автоматично відсіяно у REJECTED)
+GET {{baseUrl}}/events/pending
+Authorization: Bearer {{auth_token}}
+
+> {%
+    if (response.body && response.body.length > 0) {
+        client.global.set("event_id_1", response.body[0].id);
+    }
+    if (response.body && response.body.length > 1) {
+        client.global.set("event_id_2", response.body[1].id);
+    }
+    if (response.body && response.body.length > 2) {
+        client.global.set("event_id_3", response.body[2].id);
+    }
+%}
+
+### 3.4. Підтвердження події з використанням запропонованого тегу (suggestedTag)
+PATCH {{baseUrl}}/events/{{event_id_3}}/confirm
+Authorization: Bearer {{auth_token}}
+
+### 3.5. Підтвердження події зі зміною тегу на власний
+PATCH {{baseUrl}}/events/{{event_id_2}}/confirm?tag=%23Дедлайн_лаба
+Authorization: Bearer {{auth_token}}
+
+### 3.6. Відхилення хибного спрацювання (TOUCH без мапінгу -> REJECTED)
+PATCH {{baseUrl}}/events/{{event_id_1}}/reject
+Authorization: Bearer {{auth_token}}
+
+### 3.7. Перегляд стрічки подій за день із фільтрацією за статусом CONFIRMED (перевірка розрахованих метрик imuData)
+GET {{baseUrl}}/events?date={{testDate}}&status=CONFIRMED
+Authorization: Bearer {{auth_token}}
+
+
+###############################################################################
+### 4. НОТАТКИ (ГОЛОСОВІ ТА ТЕКСТОВІ)
+###############################################################################
+
+### 4.1. Додавання голосової нотатки з прив'язкою до події та тригером для нагадування
+POST {{baseUrl}}/notes
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "eventId": "{{event_id_2}}",
+  "contentText": "Сьогодні багато роботи над лабораторною, трохи стрес. Завтра треба обов'язково подзвонити викладачу та здати звіт.",
+  "sourceType": "VOICE",
+  "sentiment": "STRESS"
+}
+
+> {%
+    if (response.status === 201) {
+        client.global.set("note_id", response.body.id);
+    }
+%}
+
+### 4.2. Додавання звичайної текстової нотатки без прив'язки до події
+POST {{baseUrl}}/notes
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "contentText": "Чудова ранкова кава перед парами, продуктивний настрій.",
+  "sourceType": "TEXT"
+}
+
+### 4.3. Отримання нотаток за обрану дату
+GET {{baseUrl}}/notes?date={{testDate}}
+Authorization: Bearer {{auth_token}}
+
+### 4.4. Пошук нотаток за ключовим словом
+GET {{baseUrl}}/notes?query=лабораторною
+Authorization: Bearer {{auth_token}}
+
+
+###############################################################################
+### 5. ПРИВАТНІСТЬ (PRIVACY BY DESIGN), ЛОКАЛІЗАЦІЯ ТА БІЗНЕС-АНАЛІТИКА ДНЯ
+###############################################################################
+
+### 5.1. Спроба згенерувати зведення БЕЗ згоди користувача (UK — очікується 403 Forbidden)
+POST {{baseUrl}}/summaries/generate?date={{testDate}}
+Authorization: Bearer {{auth_token}}
+Accept-Language: uk
+
+### 5.2. Перевірка інтернаціоналізації помилок (EN — очікується 403 Forbidden англійською мовою)
+POST {{baseUrl}}/summaries/generate?date={{testDate}}
+Authorization: Bearer {{auth_token}}
+Accept-Language: en
+
+### 5.3. Перегляд поточних налаштувань приватності
+GET {{baseUrl}}/privacy/settings
+Authorization: Bearer {{auth_token}}
+
+### 5.4. Надання явної згоди на обробку даних через ШІ (llmConsent = true)
+PUT {{baseUrl}}/privacy/settings
+Authorization: Bearer {{auth_token}}
+Content-Type: application/json
+
+{
+  "llmConsent": true,
+  "retentionDays": 30,
+  "autoDeleteRaw": true
+}
+
+### 5.5. Генерація підсумку дня з розрахунком Day Wellness & Focus Score та чернетки нагадування
+POST {{baseUrl}}/summaries/generate?date={{testDate}}
+Authorization: Bearer {{auth_token}}
+Accept-Language: uk
+
+> {%
+    if (response.body && response.body.reminders && response.body.reminders.length > 0) {
+        client.global.set("reminder_id", response.body.reminders[0].id);
+    }
+%}
+
+### 5.6. Отримання збереженого зведення за дату
+GET {{baseUrl}}/summaries/{{testDate}}
+Authorization: Bearer {{auth_token}}
+
+### 5.7. Перегляд чернеток нагадувань (статус DRAFT)
+GET {{baseUrl}}/reminders?status=DRAFT
+Authorization: Bearer {{auth_token}}
+
+### 5.8. Підтвердження чернетки нагадування користувачем (Human-in-the-Loop)
+PATCH {{baseUrl}}/reminders/{{reminder_id}}?status=CONFIRMED
+Authorization: Bearer {{auth_token}}
+
+
+###############################################################################
+### 6. GDPR ЕКСПОРТ ТА ФУНКЦІЇ АДМІНІСТРУВАННЯ (ЛБ3)
+###############################################################################
+
+### 6.1. Повний експорт усіх даних користувача у форматі JSON
+GET {{baseUrl}}/privacy/export
+Authorization: Bearer {{auth_token}}
+
+### 6.2. Системна статистика (працює після призначення ролі ADMIN у БД + повторного login 1.2)
+GET {{baseUrl}}/admin/stats
+Authorization: Bearer {{auth_token}}
+
+### 6.3. Список усіх користувачів системи (лише для ADMIN)
+GET {{baseUrl}}/admin/users
+Authorization: Bearer {{auth_token}}
+
+### 6.4. Перевірка захисту від самоблокування адміністратора (очікується 400 Bad Request)
+PATCH {{baseUrl}}/admin/users/{{user_id}}/status?active=false
+Authorization: Bearer {{auth_token}}
+Accept-Language: uk
+
+### 6.5. Призначення / оновлення ролі користувача (USER / ADMIN)
+PATCH {{baseUrl}}/admin/users/{{user_id}}/role?role=ADMIN
+Authorization: Bearer {{auth_token}}
+
+### 6.6. Експорт резервної копії правил конфігурації та системної статистики
+GET {{baseUrl}}/admin/backup/export
+Authorization: Bearer {{auth_token}}
+
+### 6.7. Примусовий запуск очищення застарілих сирих подій за політикою збереження
+POST {{baseUrl}}/admin/maintenance/cleanup
+Authorization: Bearer {{auth_token}}
+
+### 6.8. Аудит безпеки, налаштувань JWT та GDPR-захисту
+GET {{baseUrl}}/admin/security/audit
+Authorization: Bearer {{auth_token}}
+
+### 6.9. Безповоротне видалення облікового запису та всіх даних (GDPR Purge)
+#DELETE {{baseUrl}}/privacy/purge
+#Authorization: Bearer {{auth_token}}

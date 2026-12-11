@@ -1,0 +1,32 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: wristband-diary-backend
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/personal_diary}
+    username: ${DB_USER:diary_user}
+    password: ${DB_PASSWORD:diary_password}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:V3Jpc3RiYW5kRGlhcnlTZWNyZXRLZXlGb3JMYWIzMjAyNlNlY3VyaXR5SldU}
+    expiration-ms: 86400000
+  imu:
+    noise-threshold-g: 1.15
+    high-confidence-g: 1.65
